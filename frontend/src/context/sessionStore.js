@@ -25,6 +25,7 @@ export const createSessionStore = (adapter) => {
     userData: {},
     workouts: [],
   };
+  let confirmedUser = {};
   let version = 0;
   let inFlightRefresh = null;
   let inFlightWorkouts = null;
@@ -53,6 +54,7 @@ export const createSessionStore = (adapter) => {
   };
 
   const applyUser = (user) => {
+    confirmedUser = user;
     version += 1;
     emit({ status: 'authenticated', userData: user });
     return user;
@@ -67,6 +69,7 @@ export const createSessionStore = (adapter) => {
         const user = await adapter.getProfile();
         // Drop stale refresh results if a local mutation landed while /profile/me was in flight
         if (version !== startVersion) return state.userData;
+        confirmedUser = user;
         emit({ status: 'authenticated', userData: user });
         ensureWorkouts();
         return user;
@@ -74,6 +77,7 @@ export const createSessionStore = (adapter) => {
         if (version !== startVersion) return state.userData;
         // Only treat 401 (or initial unauthenticated boot) as signed out; ignore transient 5xx hiccups
         if (error?.status === 401 || state.status !== 'authenticated') {
+          confirmedUser = {};
           emit({ status: 'unauthenticated', userData: {}, workouts: [] });
           return null;
         }
@@ -96,6 +100,7 @@ export const createSessionStore = (adapter) => {
 
   const logout = async () => {
     await adapter.logout();
+    confirmedUser = {};
     version += 1;
     // Distinct 'logged_out' state lets PrivateRoute send the user to /login instead of /accessdenied
     emit({ status: 'logged_out', userData: {}, workouts: [] });
@@ -109,28 +114,33 @@ export const createSessionStore = (adapter) => {
   const uploadAvatar = async (file) => {
     const res = await adapter.uploadAvatar(file);
     if (res?.user) return applyUser(res.user);
+    const nextUser = { ...confirmedUser, avatar: res.avatar };
+    confirmedUser = nextUser;
     version += 1;
-    emit({ userData: { ...state.userData, avatar: res.avatar } });
+    emit({ userData: nextUser });
     return state.userData;
   };
 
   const selectWorkout = async (workoutId) => {
-    const previousUser = state.userData;
     const reqVersion = ++version;
-    const prevSession = previousUser.workoutSession;
+    const prevSession = state.userData.workoutSession;
     const nextSession =
       prevSession && prevSession.activeWorkoutId === workoutId
         ? prevSession
         : { activeWorkoutId: workoutId, isCompleted: false, splitDay: null, exercises: [] };
-    emit({ userData: { ...previousUser, activeWorkoutId: workoutId, workoutSession: nextSession } });
+    emit({ userData: { ...state.userData, activeWorkoutId: workoutId, workoutSession: nextSession } });
     try {
       const res = await adapter.selectWorkout(workoutId);
       // Ignore replies from superseded swipes so the last-sent pick always wins
       if (version !== reqVersion) return state.userData;
-      if (res?.user) emit({ status: 'authenticated', userData: res.user });
+      if (res?.user) {
+        confirmedUser = res.user;
+        emit({ status: 'authenticated', userData: res.user });
+      }
       return state.userData;
     } catch (error) {
-      if (version === reqVersion) emit({ userData: previousUser });
+      // Roll back to the last server-confirmed state, even after multiple consecutive failed swipes
+      if (version === reqVersion) emit({ userData: confirmedUser });
       throw error;
     }
   };
