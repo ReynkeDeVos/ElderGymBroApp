@@ -79,6 +79,7 @@ export const runMigration = async ({ UserModel = User, mergeDuplicates = false, 
   let updated = 0;
   let merged = 0;
   let conflicts = 0;
+  let skipped = 0;
 
   for (const [cleanEmail, group] of Object.entries(byEmail)) {
     if (!cleanEmail) continue;
@@ -94,23 +95,33 @@ export const runMigration = async ({ UserModel = User, mergeDuplicates = false, 
       }
 
       if (mergeDuplicates) {
-        for (const dup of duplicates) {
-          mergeDuplicateIntoPrimary(primary, dup);
-        }
-        normalizeUser(primary, cleanEmail);
-        // Save merged primary before deleting duplicates so a save failure never loses data
-        await primary.save();
-        updated += 1;
-        for (const dup of duplicates) {
-          await UserModel.deleteOne({ _id: dup._id });
-          merged += 1;
+        try {
+          for (const dup of duplicates) {
+            mergeDuplicateIntoPrimary(primary, dup);
+          }
+          normalizeUser(primary, cleanEmail);
+          // Save merged primary before deleting duplicates so a save failure never loses data
+          await primary.save();
+          updated += 1;
+          for (const dup of duplicates) {
+            await UserModel.deleteOne({ _id: dup._id });
+            merged += 1;
+          }
+        } catch (err) {
+          skipped += 1;
+          log.error(`Skipped merge for "${cleanEmail}" (primary ${primary._id}): ${err.code ?? err.message}`);
         }
       } else {
         conflicts += duplicates.length;
         // Still fix avatar (and email if already canonical) on the primary without risking E11000
         if (normalizeUser(primary, primary.email === cleanEmail ? cleanEmail : null)) {
-          await primary.save();
-          updated += 1;
+          try {
+            await primary.save();
+            updated += 1;
+          } catch (err) {
+            skipped += 1;
+            log.error(`Skipped primary ${primary._id} (${err.code ?? err.message})`);
+          }
         }
       }
       continue;
@@ -118,16 +129,21 @@ export const runMigration = async ({ UserModel = User, mergeDuplicates = false, 
 
     const [user] = group;
     if (normalizeUser(user, cleanEmail)) {
-      await user.save();
-      updated += 1;
+      try {
+        await user.save();
+        updated += 1;
+      } catch (err) {
+        skipped += 1;
+        log.error(`Skipped user ${user._id} (${err.code ?? err.message})`);
+      }
     }
   }
 
-  log.log(`Migration complete. Updated ${updated}, merged ${merged}, unresolved conflicts ${conflicts}.`);
+  log.log(`Migration complete. Updated ${updated}, merged ${merged}, conflicts ${conflicts}, skipped ${skipped}.`);
   if (conflicts > 0) {
     log.warn('Re-run with --merge-duplicates to merge conflicting accounts into their primary account.');
   }
-  return { updated, merged, conflicts };
+  return { updated, merged, conflicts, skipped };
 };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
